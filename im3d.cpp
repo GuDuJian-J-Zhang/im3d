@@ -1329,6 +1329,243 @@ bool Im3d::GizmoScale(Id _id, float _scale_[3])
 	ctx.popId();
 	return ret;
 }
+
+// Helper: get 4 vertices of AABB face. Face order matches faceAxis/faceSign: 0 x+, 1 x-, 2 y+, 3 y-, 4 z+, 5 z-.
+static void GetAabbFaceVertices(const Vec3& _min, const Vec3& _max, int _faceIndex, Vec3 _out[4])
+{
+    switch (_faceIndex)
+    {
+    case 0: // x+
+        _out[0] = Vec3(_max.x, _max.y, _min.z);
+        _out[1] = Vec3(_max.x, _max.y, _max.z);
+        _out[2] = Vec3(_max.x, _min.y, _max.z);
+        _out[3] = Vec3(_max.x, _min.y, _min.z);
+        break;
+    case 1: // x-
+        _out[0] = Vec3(_min.x, _min.y, _min.z);
+        _out[1] = Vec3(_min.x, _min.y, _max.z);
+        _out[2] = Vec3(_min.x, _max.y, _max.z);
+        _out[3] = Vec3(_min.x, _max.y, _min.z);
+        break;
+    case 2: // y+
+        _out[0] = Vec3(_min.x, _max.y, _min.z);
+        _out[1] = Vec3(_min.x, _max.y, _max.z);
+        _out[2] = Vec3(_max.x, _max.y, _max.z);
+        _out[3] = Vec3(_max.x, _max.y, _min.z);
+        break;
+    case 3: // y-
+        _out[0] = Vec3(_max.x, _min.y, _min.z);
+        _out[1] = Vec3(_max.x, _min.y, _max.z);
+        _out[2] = Vec3(_min.x, _min.y, _max.z);
+        _out[3] = Vec3(_min.x, _min.y, _min.z);
+        break;
+    case 4: // z+
+        _out[0] = Vec3(_max.x, _min.y, _max.z);
+        _out[1] = Vec3(_max.x, _max.y, _max.z);
+        _out[2] = Vec3(_min.x, _max.y, _max.z);
+        _out[3] = Vec3(_min.x, _min.y, _max.z);
+        break;
+    case 5: // z-
+        _out[0] = Vec3(_min.x, _min.y, _min.z);
+        _out[1] = Vec3(_min.x, _max.y, _min.z);
+        _out[2] = Vec3(_max.x, _max.y, _min.z);
+        _out[3] = Vec3(_max.x, _min.y, _min.z);
+        break;
+    default:
+        break;
+    }
+}
+
+bool Im3d::GizmoAabbResize(Id id, float _center[3], float _half[3])
+{
+    Context& ctx = GetContext();
+    PushId(id);
+    ctx.m_appId = id;
+
+    const Vec3 axes[3] = {
+        Vec3(1,0,0),
+        Vec3(0,1,0),
+        Vec3(0,0,1)
+    };
+    const int faceAxis[6] = { 0,0,1,1,2,2 };
+    const int faceSign[6] = { +1,-1,+1,-1,+1,-1 };
+
+    Vec3 tCenter(_center[0], _center[1], _center[2]);
+    Vec3 tHalf(_half[0], _half[1], _half[2]);
+
+    const float kMinHalf = 1e-3f;
+    bool changed = false;
+    Vec3& storedFixedFaceCenter = ctx.m_gizmoStateVec3;
+    Vec3& storedInitialHit = *((Vec3*)ctx.m_gizmoStateMat3.m); // initial ray hit when click (for drag distance)
+
+    const AppData& appData = ctx.getAppData();
+    Ray ray(appData.m_cursorRayOrigin, appData.m_cursorRayDirection);
+    Vec3 boxMin = tCenter - tHalf;
+    Vec3 boxMax = tCenter + tHalf;
+
+    // --- Hit test: find closest face intersected by ray ---
+    float bestT = FLT_MAX;
+    Id bestId = Id_Invalid;
+    bool bestIntersects = false;
+
+    for (int i = 0; i < 6; ++i)
+    {
+        int axis = faceAxis[i];
+        float sign = (float)faceSign[i];
+        Vec3 n = axes[axis] * sign;
+        Vec3 faceCenter = tCenter + n * tHalf[axis];
+        Plane tPlane(n, faceCenter);
+        float t = 0.0f;
+        if (!Intersect(ray, tPlane, t) || t < 0.0f)
+            continue;
+
+        Vec3 hit = ray.m_origin + ray.m_direction * t;
+        int uAxis = (axis + 1) % 3;
+        int vAxis = (axis + 2) % 3;
+        Vec3 d = hit - faceCenter;
+        float du = Dot(d, axes[uAxis]);
+        float dv = Dot(d, axes[vAxis]);
+        bool onFace = fabs(du) <= tHalf[uAxis] && fabs(dv) <= tHalf[vAxis];
+        if (!onFace)
+            continue;
+
+        if (t < bestT)
+        {
+            bestT = t;
+            bestId = MakeId(i);
+            bestIntersects = true;
+        }
+    }
+
+    int activeFaceIndex = -1;
+    for (int i = 0; i < 6; ++i)
+    {
+        if (MakeId(i) == ctx.m_activeId)
+        {
+            activeFaceIndex = i;
+            break;
+        }
+    }
+
+    if (activeFaceIndex >= 0 && ctx.isKeyDown(Action_Select))
+    {
+        int axis = faceAxis[activeFaceIndex];
+        float sign = (float)faceSign[activeFaceIndex];
+        Vec3 n = axes[axis] * sign;
+        Vec3 fixedCenter = storedFixedFaceCenter;
+        // Use view plane through storedInitialHit (click point) so first frame intersection = click point, no jump.
+        Vec3 planeOrigin = storedInitialHit;
+        Vec3 planeNormal;
+        if (appData.m_projOrtho)
+            planeNormal = appData.m_viewDirection;
+        else
+        {
+            Vec3 toPlane = planeOrigin - appData.m_viewOrigin;
+            float len = Length(toPlane);
+            if (len >= 1e-5f)
+                planeNormal = toPlane / len;
+            else
+                planeNormal = Vec3(0, 0, 1);
+        }
+        Plane dragPlane(planeNormal, planeOrigin);
+        float t = 0.0f;
+        if (Intersect(ray, dragPlane, t) && t >= 0.0f)
+        {
+            Vec3 intersection = ray.m_origin + ray.m_direction * t;
+            float signDist = Dot(intersection - fixedCenter, n);
+            float newHalf = signDist * 0.5f;
+            newHalf = Max(newHalf, kMinHalf);
+            tHalf[axis] = newHalf;
+            tCenter = fixedCenter + n * newHalf;
+            _center[0] = tCenter.x; _center[1] = tCenter.y; _center[2] = tCenter.z;
+            _half[0] = tHalf.x; _half[1] = tHalf.y; _half[2] = tHalf.z;
+            changed = true;
+        }
+    }
+    else if (activeFaceIndex >= 0 && !ctx.isKeyDown(Action_Select))
+    {
+        ctx.makeActive(Id_Invalid);
+        // Clear stored state so next drag does not use stale data
+        storedFixedFaceCenter = Vec3(0, 0, 0);
+        storedInitialHit = Vec3(0, 0, 0);
+    }
+    else if (bestId != Id_Invalid)
+    {
+        if (bestId == ctx.m_hotId)
+        {
+            if (ctx.isKeyDown(Action_Select))
+            {
+                ctx.makeActive(bestId);
+                int fi = 0;
+                for (int i = 0; i < 6; ++i) { if (MakeId(i) == bestId) { fi = i; break; } }
+                int axis = faceAxis[fi];
+                float sign = (float)faceSign[fi];
+                Vec3 n = axes[axis] * sign;
+                storedFixedFaceCenter = tCenter - n * tHalf[axis];
+                storedInitialHit = ray.m_origin + ray.m_direction * bestT; // like uniform scale: store initial hit for drag
+            }
+        }
+        // Same gizmo (our 6 faces): always update hot to current hit face so highlight follows cursor.
+        // makeHot() uses depth so a farther face would never become hot when moving from a near face.
+        bool hotIsOurFace = false;
+        for (int i = 0; i < 6; ++i) { if (MakeId(i) == ctx.m_hotId) { hotIsOurFace = true; break; } }
+        if (hotIsOurFace && !ctx.isKeyDown(Action_Select))
+        {
+            ctx.m_hotId = bestId;
+            ctx.m_hotDepth = bestT;
+            ctx.m_appHotId = ctx.m_appId;
+        }
+        else
+            ctx.makeHot(bestId, bestT, bestIntersects);
+    }
+    else
+    {
+        ctx.resetId();
+    }
+
+    boxMin = tCenter - tHalf;
+    boxMax = tCenter + tHalf;
+    // --- When dragging, draw axis line like gizmoAxisScale_Draw (line 3082-3091) ---
+    if (activeFaceIndex >= 0 && ctx.isKeyDown(Action_Select))
+    {
+        int axis = faceAxis[activeFaceIndex];
+        float sign = (float)faceSign[activeFaceIndex];
+        Vec3 n = axes[axis] * sign;
+        Vec3 fixedCenter = storedFixedFaceCenter;
+        ctx.pushColor(Color_GizmoHighlight);
+        ctx.pushEnableSorting(false);
+        ctx.begin(PrimitiveMode_Lines);
+            ctx.vertex(fixedCenter - n * 999.0f, ctx.m_gizmoSizePixels * 0.5f, Color_GizmoHighlight);
+            ctx.vertex(fixedCenter + n * 999.0f, ctx.m_gizmoSizePixels * 0.5f, Color_GizmoHighlight);
+        ctx.end();
+        ctx.popEnableSorting();
+        ctx.popColor();
+    }
+    // --- Draw six semi-transparent faces after hit test (like GizmoScale); hot face in yellow ---
+    ctx.pushEnableSorting(true);
+    const float faceAlpha = 0.35f;
+    for (int i = 0; i < 6; ++i)
+    {
+        Id faceId = MakeId(i);
+        bool isHot = (faceId == ctx.m_hotId);
+        bool isActive = (faceId == ctx.m_activeId);
+        int axis = faceAxis[i];
+        Color faceColor = (isHot || isActive) ? Color_GizmoHighlight : Color_Green;
+        faceColor.setA(faceAlpha * (isHot || isActive ? 0.9f : 1.0f));
+        ctx.pushColor(faceColor);
+        ctx.pushAlpha(faceAlpha);
+        Vec3 quad[4];
+        GetAabbFaceVertices(boxMin, boxMax, i, quad);
+        DrawQuadFilled(quad[0], quad[1], quad[2], quad[3]);
+        ctx.popAlpha();
+        ctx.popColor();
+    }
+    ctx.popEnableSorting();
+
+    PopId();
+    return changed;
+}
+
 bool Im3d::Gizmo(Id _id, float _transform_[4*4])
 {
 	IM3D_ASSERT(_transform_);

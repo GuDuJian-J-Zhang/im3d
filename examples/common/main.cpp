@@ -141,6 +141,22 @@ int main(int, char**)
 			ImGui::TreePop();
 		}
 
+		if (ImGui::TreeNode("AABB Resize Gizmo"))
+		{
+		 // GizmoAabbResize: drag a face to resize the box; the opposite face stays fixed. center/half in world space.
+			static Im3d::Vec3 aabbCenter{ 0.0f, 0.0f, 0.0f };
+			static Im3d::Vec3 aabbHalf { 0.5f, 0.5f, 0.5f };
+
+			if (Im3d::GizmoAabbResize("GizmoAabbResize", aabbCenter, aabbHalf))
+			{
+				ImGui::Text("Center: %.3f, %.3f, %.3f", aabbCenter[0], aabbCenter[1], aabbCenter[2]);
+				ImGui::Text("Half:   %.3f, %.3f, %.3f", aabbHalf[0], aabbHalf[1], aabbHalf[2]);
+			}
+			ImGui::Text("Hover/drag a face to resize; opposite face stays fixed.");
+
+			ImGui::TreePop();
+		}
+
 		
 		if (ImGui::TreeNode("Hierarchical Gizmos"))
 		{
