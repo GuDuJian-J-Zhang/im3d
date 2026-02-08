@@ -1362,68 +1362,76 @@ static void GizmoScale9_DrawCube(const Vec3& _center, float _size, Color _color)
 	ctx.end();
 }
 
-bool Im3d::GizmoScale9Coners(Id _id, float _scale_[3], bool _local)
+bool Im3d::GizmoScale9Corners(Id _id, Vec3& _scale, Vec3& _translation, const Vec3& _baseSize, bool _local)
 {
 	Context& ctx = GetContext();
 	ctx.pushId(_id);
 	ctx.m_appId = _id;
 
-	Vec3 scale(_scale_[0], _scale_[1], _scale_[2]);
-	Vec3 origin = ctx.getMatrix().getTranslation();
+	Vec3 origin = _translation;
 	Vec3 right = Normalize(ctx.getMatrix().getCol(0));
-	Vec3 up    = Normalize(ctx.getMatrix().getCol(1));
-	Vec3 fwd   = Normalize(ctx.getMatrix().getCol(2));
+	Vec3 up = Normalize(ctx.getMatrix().getCol(1));
+	Vec3 fwd = Normalize(ctx.getMatrix().getCol(2));
+
 	if (!_local)
 	{
 		right = Vec3(1, 0, 0);
-		up    = Vec3(0, 1, 0);
-		fwd   = Vec3(0, 0, 1);
+		up = Vec3(0, 1, 0);
+		fwd = Vec3(0, 0, 1);
 	}
 
-	const float baseOffset = 0.5f;
-	const float heightOffset = 1.0f;
-	float halfX = baseOffset * scale.x;
-	float halfZ = baseOffset * scale.z;
-	float height = heightOffset * scale.y;
+	// 计算当前实际AABB尺寸 = baseSize * scale
+	Vec3 actualSize(_baseSize.x * _scale.x, _baseSize.y * _scale.y, _baseSize.z * _scale.z);
+	Vec3 halfSize = actualSize * 0.5f;
 
+	// Gizmo手柄的显示比例（用于绘制，不影响逻辑）
+	const float displayScale = 0.5f; // 手柄显示比例
 	float handleRadius = ctx.pixelsToWorldSize(origin, ctx.m_gizmoSizePixels * 2.0f);
 	float cubeSize = handleRadius;
 
-	#if IM3D_CULL_GIZMOS
-		if (!ctx.isVisible(origin, height + Max(halfX, halfZ)))
-		{
-			ctx.popId();
-			return false;
-		}
-	#endif
+#if IM3D_CULL_GIZMOS
+	float cullRadius = Max(Max(halfSize.x, halfSize.y), halfSize.z);
+	if (!ctx.isVisible(origin, cullRadius))
+	{
+		ctx.popId();
+		return false;
+	}
+#endif
 
 	const AppData& appData = ctx.getAppData();
 	Ray ray(appData.m_cursorRayOrigin, appData.m_cursorRayDirection);
-	bool inGizmo = ctx.m_appHotId == ctx.m_appId || Intersects(ray, Sphere(origin, height + Max(halfX, halfZ)));
+	bool inGizmo = ctx.m_appHotId == ctx.m_appId || Intersects(ray, Sphere(origin, Max(Max(halfSize.x, halfSize.y), halfSize.z)));
 
-	// Local-space handle positions (Y-up box: bottom y=0, top y=height, XZ centered)
+	// 9个手柄的局部位置（基于实际AABB）
 	static const int kNumHandles = 9;
 	Vec3 localPos[9] = {
-		Vec3(-halfX, 0, -halfZ), Vec3(halfX, 0, -halfZ), Vec3(-halfX, 0, halfZ), Vec3(halfX, 0, halfZ),
-		Vec3(0, 0, -halfZ), Vec3(0, 0, halfZ), Vec3(-halfX, 0, 0), Vec3(halfX, 0, 0),
-		Vec3(0, height, 0)
+		Vec3(-halfSize.x, 0, -halfSize.z), Vec3(halfSize.x, 0, -halfSize.z),
+		Vec3(-halfSize.x, 0, halfSize.z),  Vec3(halfSize.x, 0, halfSize.z),
+		Vec3(0, 0, -halfSize.z),           Vec3(0, 0, halfSize.z),
+		Vec3(-halfSize.x, 0, 0),           Vec3(halfSize.x, 0, 0),
+		Vec3(0, actualSize.y, 0)           // 顶部在实际高度
 	};
+
 	Id handleIds[9] = {
 		MakeId("9c0"), MakeId("9c1"), MakeId("9c2"), MakeId("9c3"),
 		MakeId("9c4"), MakeId("9c5"), MakeId("9c6"), MakeId("9c7"),
 		MakeId("9c8")
 	};
-	// Handle type: 0=corner XZ, 1=edge Z, 2=edge X, 3=top Y
+
+	// 手柄类型: 0=XZ角, 1=Z边, 2=X边, 3=Y顶部
 	int handleType[9] = { 0, 0, 0, 0, 1, 1, 2, 2, 3 };
+
+	// 手柄在轴上的符号: -1表示负方向, +1表示正方向
+	float handleAxisSign[9] = { 0, 0, 0, 0, -1, 1, -1, 1, 0 };
 
 	Vec3 worldPos[9];
 	for (int i = 0; i < kNumHandles; ++i)
 		worldPos[i] = origin + right * localPos[i].x + up * localPos[i].y + fwd * localPos[i].z;
 
-	// Hit test: closest handle
+	// 碰撞检测：找到最近的手柄
 	if (inGizmo && !ctx.isKeyDown(Action_Select))
 	{
-		float bestT = 1e30f;
+		float bestT = FLT_MAX;
 		Id bestId = Id_Invalid;
 		for (int i = 0; i < kNumHandles; ++i)
 		{
@@ -1443,11 +1451,13 @@ bool Im3d::GizmoScale9Coners(Id _id, float _scale_[3], bool _local)
 		}
 	}
 
-	// Behavior: apply scale from ray interaction
+	// 拖拽状态存储
 	Vec3& storedScale = ctx.m_gizmoStateVec3;
-	Vec3& storedInitialHit = *((Vec3*)ctx.m_gizmoStateMat3.m); // initial intersection on drag plane
+	Vec3& storedInitialHit = *((Vec3*)ctx.m_gizmoStateMat3.m);
+	Vec3& storedOrigin = *((Vec3*)(ctx.m_gizmoStateMat3.m + 3));
 	bool ret = false;
 
+	// 处理拖拽行为
 	for (int i = 0; i < kNumHandles; ++i)
 	{
 		if (handleIds[i] != ctx.m_activeId) continue;
@@ -1459,33 +1469,39 @@ bool Im3d::GizmoScale9Coners(Id _id, float _scale_[3], bool _local)
 			break;
 		}
 
-		// Drag: use drag plane through storedInitialHit (like GizmoAabbResize) to avoid first-frame jump
-		if (handleType[i] == 3) // Top: scale Y only (fixed vertical plane through Y axis and initial click)
+		// 计算初始实际尺寸
+		Vec3 storedActualSize(_baseSize.x * storedScale.x, _baseSize.y * storedScale.y, _baseSize.z * storedScale.z);
+
+		if (handleType[i] == 3) // Y轴顶部：底面(Y=0)固定
 		{
-			Vec3 toStored = storedInitialHit - origin;
+			// 底面中心固定在初始位置
+			Vec3 fixedBottomCenter = storedOrigin;
+
+			Vec3 toStored = storedInitialHit - storedOrigin;
 			if (Length2(toStored) >= 1e-12f)
 			{
 				Vec3 planeNorm = Normalize(Cross(up, Normalize(toStored)));
-				Plane plane(planeNorm, origin);
+				Plane plane(planeNorm, storedOrigin);
 				float t0;
 				if (Intersect(ray, plane, t0))
 				{
 					Vec3 hit = ray.m_origin + ray.m_direction * t0;
-					float currentY = Dot(hit - origin, up);
-					float storedY = Dot(toStored, up);
-					if (fabsf(storedY) < 1e-6f) storedY = 1e-6f;
-					float factor = currentY / storedY;
-					factor = Max(factor, 1e-4f);
-					factor = Snap(factor, appData.m_snapScale);
-					scale.y = storedScale.y * factor;
-					_scale_[1] = scale.y;
+
+					// 新的实际高度 = 从底面到拖拽点的距离
+					float newActualHeight = Dot(hit - fixedBottomCenter, up);
+					newActualHeight = Max(newActualHeight, 1e-4f);
+					newActualHeight = Snap(newActualHeight, appData.m_snapScale);
+
+					// 反推新的scale
+					_scale.y = newActualHeight / _baseSize.y;
+
+					// 原点不变（底面固定）
 					ret = true;
 				}
 			}
 		}
-		else
+		else if (handleType[i] == 0) // XZ角：径向缩放，中心保持
 		{
-			// Use drag plane through storedInitialHit (like GizmoAabbResize) for smooth dragging
 			Vec3 planeOrigin = storedInitialHit;
 			Vec3 planeNormal;
 			if (appData.m_projOrtho)
@@ -1494,68 +1510,120 @@ bool Im3d::GizmoScale9Coners(Id _id, float _scale_[3], bool _local)
 			{
 				Vec3 toPlane = planeOrigin - appData.m_viewOrigin;
 				float len = Length(toPlane);
-				if (len >= 1e-5f)
-					planeNormal = toPlane / len;
-				else
-					planeNormal = up;
+				planeNormal = (len >= 1e-5f) ? (toPlane / len) : up;
 			}
 			Plane dragPlane(planeNormal, planeOrigin);
 			float t0;
 			if (Intersect(ray, dragPlane, t0))
 			{
 				Vec3 hit = ray.m_origin + ray.m_direction * t0;
-				Vec3 toHit = hit - origin;
-				Vec3 toStored = storedInitialHit - origin;
-				float factor;
-				if (handleType[i] == 0) // Corner: radial scale XZ
-				{
-					float lenCur = Length(Vec3(Dot(toHit, right), 0.0f, Dot(toHit, fwd)));
-					float lenStored = Length(Vec3(Dot(toStored, right), 0.0f, Dot(toStored, fwd)));
-					if (lenStored < 1e-6f) lenStored = 1e-6f;
-					factor = lenCur / lenStored;
-					factor = Max(factor, 1e-4f);
-					factor = Snap(factor, appData.m_snapScale);
-					scale.x = storedScale.x * factor;
-					scale.z = storedScale.z * factor;
-					_scale_[0] = scale.x;
-					_scale_[2] = scale.z;
-				}
-				else if (handleType[i] == 1) // Edge Z: scale Z only (signed distance along fwd, like GizmoAabbResize)
-				{
-					float curZ = Dot(toHit, fwd);
-					float storedZ = Dot(toStored, fwd);
-					if (fabsf(storedZ) < 1e-6f) storedZ = (storedZ >= 0.0f ? 1e-6f : -1e-6f);
-					factor = curZ / storedZ;
-					factor = Max(factor, 1e-4f);
-					factor = Snap(factor, appData.m_snapScale);
-					scale.z = storedScale.z * factor;
-					_scale_[2] = scale.z;
-				}
-				else // Edge X (handleType 2): scale X only (signed distance along right)
-				{
-					float curX = Dot(toHit, right);
-					float storedX = Dot(toStored, right);
-					if (fabsf(storedX) < 1e-6f) storedX = (storedX >= 0.0f ? 1e-6f : -1e-6f);
-					factor = curX / storedX;
-					factor = Max(factor, 1e-4f);
-					factor = Snap(factor, appData.m_snapScale);
-					scale.x = storedScale.x * factor;
-					_scale_[0] = scale.x;
-				}
+				Vec3 toHit = hit - storedOrigin;
+				Vec3 toStored = storedInitialHit - storedOrigin;
+
+				// 在XZ平面计算径向距离
+				float lenCur = Length(Vec3(Dot(toHit, right), 0.0f, Dot(toHit, fwd)));
+				float lenStored = Length(Vec3(Dot(toStored, right), 0.0f, Dot(toStored, fwd)));
+				if (lenStored < 1e-6f) lenStored = 1e-6f;
+
+				float factor = lenCur / lenStored;
+				factor = Max(factor, 1e-4f);
+				factor = Snap(factor, appData.m_snapScale);
+
+				_scale.x = storedScale.x * factor;
+				_scale.z = storedScale.z * factor;
+				ret = true;
+			}
+		}
+		else if (handleType[i] == 1) // Z边：固定对面
+		{
+			float sign = handleAxisSign[i]; // -1(后边) 或 +1(前边)
+
+			// 计算固定面的世界位置（对面）
+			// 如果拖拽+Z边(sign=+1)，固定-Z面
+			Vec3 fixedFaceCenter = storedOrigin - fwd * (sign * storedActualSize.z * 0.5f);
+
+			Vec3 planeOrigin = storedInitialHit;
+			Vec3 planeNormal;
+			if (appData.m_projOrtho)
+				planeNormal = appData.m_viewDirection;
+			else
+			{
+				Vec3 toPlane = planeOrigin - appData.m_viewOrigin;
+				float len = Length(toPlane);
+				planeNormal = (len >= 1e-5f) ? (toPlane / len) : up;
+			}
+			Plane dragPlane(planeNormal, planeOrigin);
+			float t0;
+			if (Intersect(ray, dragPlane, t0))
+			{
+				Vec3 hit = ray.m_origin + ray.m_direction * t0;
+
+				// 从固定面到拖拽点的实际距离（新的完整AABB尺寸）
+				float newActualSizeZ = Dot(hit - fixedFaceCenter, fwd) * sign;
+				newActualSizeZ = Max(newActualSizeZ, 1e-4f);
+				newActualSizeZ = Snap(newActualSizeZ, appData.m_snapScale);
+
+				// 反推新的scale
+				_scale.z = newActualSizeZ / _baseSize.z;
+
+				// 新原点 = 固定面中心 + 半个新尺寸
+				_translation = fixedFaceCenter + fwd * (sign * newActualSizeZ * 0.5f);
+				origin = _translation;
+				ret = true;
+			}
+		}
+		else // handleType == 2, X边：固定对面
+		{
+			float sign = handleAxisSign[i]; // -1(左边) 或 +1(右边)
+
+			// 计算固定面的世界位置（对面）
+			Vec3 fixedFaceCenter = storedOrigin - right * (sign * storedActualSize.x * 0.5f);
+
+			Vec3 planeOrigin = storedInitialHit;
+			Vec3 planeNormal;
+			if (appData.m_projOrtho)
+				planeNormal = appData.m_viewDirection;
+			else
+			{
+				Vec3 toPlane = planeOrigin - appData.m_viewOrigin;
+				float len = Length(toPlane);
+				planeNormal = (len >= 1e-5f) ? (toPlane / len) : up;
+			}
+			Plane dragPlane(planeNormal, planeOrigin);
+			float t0;
+			if (Intersect(ray, dragPlane, t0))
+			{
+				Vec3 hit = ray.m_origin + ray.m_direction * t0;
+
+				// 从固定面到拖拽点的实际距离
+				float newActualSizeX = Dot(hit - fixedFaceCenter, right) * sign;
+				newActualSizeX = Max(newActualSizeX, 1e-4f);
+				newActualSizeX = Snap(newActualSizeX, appData.m_snapScale);
+
+				// 反推新的scale
+				_scale.x = newActualSizeX / _baseSize.x;
+
+				// 新原点 = 固定面中心 + 半个新尺寸
+				_translation = fixedFaceCenter + right * (sign * newActualSizeX * 0.5f);
+				origin = _translation;
 				ret = true;
 			}
 		}
 		break;
 	}
 
-	// Start drag on click: store intersection on drag plane (like GizmoAabbResize uses storedInitialHit)
+	// 开始拖拽：存储初始状态
 	if (inGizmo && ctx.isKeyDown(Action_Select))
+	{
 		for (int i = 0; i < kNumHandles; ++i)
+		{
 			if (handleIds[i] == ctx.m_hotId)
 			{
 				ctx.makeActive(handleIds[i]);
-				storedScale = scale;
-				if (handleType[i] == 3) // Top: use vertical plane through Y axis and click point
+				storedScale = _scale;
+				storedOrigin = origin;
+
+				if (handleType[i] == 3) // 顶部
 				{
 					float t0, t1;
 					if (Intersect(ray, Sphere(worldPos[i], handleRadius), t0, t1))
@@ -1576,7 +1644,7 @@ bool Im3d::GizmoScale9Coners(Id _id, float _scale_[3], bool _local)
 							storedInitialHit = clickHit;
 					}
 				}
-				else // Bottom handles: use horizontal plane
+				else // 底部手柄
 				{
 					Plane plane(up, origin);
 					float t;
@@ -1591,46 +1659,91 @@ bool Im3d::GizmoScale9Coners(Id _id, float _scale_[3], bool _local)
 				}
 				break;
 			}
+		}
+	}
 
-	// Draw with rotation+translation only (no scale) so gizmo cubes/lines stay constant screen size
-	#ifdef IM3D_GIZMO_LAYER_ID
-		ctx.pushLayerId(IM3D_GIZMO_LAYER_ID);
-	#endif
+	// 重新计算当前实际尺寸（可能已被修改）
+	origin = _translation;
+	actualSize = Vec3(_baseSize.x * _scale.x, _baseSize.y * _scale.y, _baseSize.z * _scale.z);
+	halfSize = actualSize * 0.5f;
+
+	// 更新手柄位置
+	localPos[0] = Vec3(-halfSize.x, 0, -halfSize.z);
+	localPos[1] = Vec3(halfSize.x, 0, -halfSize.z);
+	localPos[2] = Vec3(-halfSize.x, 0, halfSize.z);
+	localPos[3] = Vec3(halfSize.x, 0, halfSize.z);
+	localPos[4] = Vec3(0, 0, -halfSize.z);
+	localPos[5] = Vec3(0, 0, halfSize.z);
+	localPos[6] = Vec3(-halfSize.x, 0, 0);
+	localPos[7] = Vec3(halfSize.x, 0, 0);
+	localPos[8] = Vec3(0, actualSize.y, 0);
+
+	// 绘制Gizmo
+#ifdef IM3D_GIZMO_LAYER_ID
+	ctx.pushLayerId(IM3D_GIZMO_LAYER_ID);
+#endif
 	ctx.pushEnableSorting(true);
 	Mat4 drawMatrix(origin, Mat3(right, up, fwd), Vec3(1.0f, 1.0f, 1.0f));
 	ctx.pushMatrix(drawMatrix);
 
-	Color lineColor(0.4f, 0.4f, 0.4f, 0.4f);
+	// 绘制手柄立方体
 	for (int i = 0; i < kNumHandles; ++i)
 	{
 		bool isActive = (handleIds[i] == ctx.m_activeId);
 		bool isHot = (handleIds[i] == ctx.m_hotId);
-		Color cubeColor = isActive ? Color_GizmoHighlight : (isHot ? Color(0.8f, 0.8f, 0.8f, 1.0f) : Color(0.6f, 0.6f, 0.6f, 1.0f));
+		Color cubeColor = isActive ? Color_GizmoHighlight :
+			(isHot ? Color(1.0f, 1.0f, 0.0f, 1.0f) : Color(0.7f, 0.7f, 0.7f, 1.0f));
 		GizmoScale9_DrawCube(localPos[i], cubeSize, cubeColor);
 	}
 
+	// 绘制框架线
+	Color lineColor(0.5f, 0.5f, 0.5f, 0.6f);
+
+	// 底部矩形
 	DrawLine(localPos[0], localPos[1], 1.0f, lineColor);
 	DrawLine(localPos[1], localPos[3], 1.0f, lineColor);
 	DrawLine(localPos[3], localPos[2], 1.0f, lineColor);
 	DrawLine(localPos[2], localPos[0], 1.0f, lineColor);
-	DrawLine(Vec3(-halfX, 0, -halfZ), Vec3(-halfX, height, -halfZ), 1.0f, lineColor);
-	DrawLine(Vec3(halfX, 0, -halfZ), Vec3(halfX, height, -halfZ), 1.0f, lineColor);
-	DrawLine(Vec3(-halfX, 0, halfZ), Vec3(-halfX, height, halfZ), 1.0f, lineColor);
-	DrawLine(Vec3(halfX, 0, halfZ), Vec3(halfX, height, halfZ), 1.0f, lineColor);
-	DrawLine(Vec3(-halfX, height, -halfZ), Vec3(halfX, height, -halfZ), 1.0f, lineColor);
-	DrawLine(Vec3(halfX, height, -halfZ), Vec3(halfX, height, halfZ), 1.0f, lineColor);
-	DrawLine(Vec3(halfX, height, halfZ), Vec3(-halfX, height, halfZ), 1.0f, lineColor);
-	DrawLine(Vec3(-halfX, height, halfZ), Vec3(-halfX, height, -halfZ), 1.0f, lineColor);
+
+	// 垂直边
+	DrawLine(Vec3(-halfSize.x, 0, -halfSize.z), Vec3(-halfSize.x, actualSize.y, -halfSize.z), 1.0f, lineColor);
+	DrawLine(Vec3(halfSize.x, 0, -halfSize.z), Vec3(halfSize.x, actualSize.y, -halfSize.z), 1.0f, lineColor);
+	DrawLine(Vec3(-halfSize.x, 0, halfSize.z), Vec3(-halfSize.x, actualSize.y, halfSize.z), 1.0f, lineColor);
+	DrawLine(Vec3(halfSize.x, 0, halfSize.z), Vec3(halfSize.x, actualSize.y, halfSize.z), 1.0f, lineColor);
+
+	// 顶部矩形
+	DrawLine(Vec3(-halfSize.x, actualSize.y, -halfSize.z), Vec3(halfSize.x, actualSize.y, -halfSize.z), 1.0f, lineColor);
+	DrawLine(Vec3(halfSize.x, actualSize.y, -halfSize.z), Vec3(halfSize.x, actualSize.y, halfSize.z), 1.0f, lineColor);
+	DrawLine(Vec3(halfSize.x, actualSize.y, halfSize.z), Vec3(-halfSize.x, actualSize.y, halfSize.z), 1.0f, lineColor);
+	DrawLine(Vec3(-halfSize.x, actualSize.y, halfSize.z), Vec3(-halfSize.x, actualSize.y, -halfSize.z), 1.0f, lineColor);
 
 	ctx.popMatrix();
 	ctx.popEnableSorting();
-	#ifdef IM3D_GIZMO_LAYER_ID
-		ctx.popLayerId();
-	#endif
+#ifdef IM3D_GIZMO_LAYER_ID
+	ctx.popLayerId();
+#endif
 	ctx.popId();
 	return ret;
 }
 
+// 可选：保留float数组接口的包装函数
+bool Im3d::GizmoScale9Corners(Id _id, float _scale_[3], float _translation[3], const float _baseSize[3], bool _local)
+{
+	Vec3 scale(_scale_[0], _scale_[1], _scale_[2]);
+	Vec3 translation(_translation[0], _translation[1], _translation[2]);
+	Vec3 baseSize(1.0f, 1.0f, 1.0f);
+	if (_baseSize)
+	{
+		baseSize.x = _baseSize[0];
+		baseSize.y = _baseSize[1];
+		baseSize.z = _baseSize[2];
+	}
+	bool result = GizmoScale9Corners(_id, scale, translation, baseSize, _local);
+	_scale_[0] = scale.x;
+	_scale_[1] = scale.y;
+	_scale_[2] = scale.z;
+	return result;
+}
 // Helper: get 4 vertices of AABB face. Face order matches faceAxis/faceSign: 0 x+, 1 x-, 2 y+, 3 y-, 4 z+, 5 z-.
 static void GetAabbFaceVertices(const Vec3& _min, const Vec3& _max, int _faceIndex, Vec3 _out[4])
 {
@@ -1867,7 +1980,7 @@ bool Im3d::GizmoAabbResize(Id id, float _center[3], float _half[3])
     return changed;
 }
 
-bool Im3d::Gizmo(Id _id, float _transform_[4*4])
+bool Im3d::Gizmo(Id _id, float _transform_[4*4], const float _baseSize[3])
 {
 	IM3D_ASSERT(_transform_);
 
@@ -1901,9 +2014,11 @@ bool Im3d::Gizmo(Id _id, float _transform_[4*4])
 		case GizmoMode_Scale:
 		{
 			Vec3 scale = outMat4->getScale();
-			if (GizmoScale9Coners(_id, scale))
+			Vec3 translation = outMat4->getTranslation();
+			if (GizmoScale9Corners(_id, scale, translation, _baseSize, ctx.m_gizmoLocal))
 			{
 				outMat4->setScale(scale);
+				outMat4->setTranslation(translation);
 				ret = true;
 			}
 			break;

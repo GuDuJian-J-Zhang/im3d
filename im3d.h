@@ -191,15 +191,16 @@ IM3D_API bool GizmoScale(const char* _id, float _scale_[3]); // local scale only
 IM3D_API bool GizmoAabbResize(const char* _id, float _center[3], float _half[3]);
 // Unified gizmo, selects local/global, translation/rotation/scale based on the context-global gizmo modes. Return true if the gizmo is active.
 IM3D_API bool Gizmo(const char* _id, float _translation_[3], float _rotation_[3*3], float _scale_[3]); // any of _translation_/_rotation_/_scale_ may be null.
-IM3D_API bool Gizmo(const char* _id, float _transform_[4*4]);
+IM3D_API bool Gizmo(const char* _id, float _transform_[4*4], const float _baseSize[3] = nullptr);
 
 // Gizmo* overloads which take an ID directly. In some cases the app may want to call MakeId() separately, usually to change the gizmo appearance if hot/active.
 IM3D_API bool GizmoTranslation(Id _id, float _translation_[3], bool _local = false);
 IM3D_API bool GizmoRotation(Id _id, float _rotation_[3*3], bool _local = false);
 IM3D_API bool GizmoScale(Id _id, float _scale_[3]);
 IM3D_API bool GizmoAabbResize(Id id, float _center[3], float _half[3]);
-IM3D_API bool GizmoScale9Coners(Id _id, float _scale_[3], bool _local = false);
-IM3D_API bool Gizmo(Id _id, float _transform_[4*4]);
+IM3D_API bool GizmoScale9Corners(Id _id, Vec3& _scale, Vec3& _translation, const Vec3& _baseSize, bool _local = false);
+IM3D_API bool GizmoScale9Corners(Id _id, float _scale_[3], float _translation[3], const float _baseSize[3], bool _local = false);
+IM3D_API bool Gizmo(Id _id, float _transform_[4*4], const float _baseSize[3] = nullptr);
 IM3D_API bool Gizmo(Id _id, float _translation_[3], float _rotation_[3*3], float _scale_[3]);
 
 // Return true once when the current gizmo is made active.
@@ -889,10 +890,10 @@ inline Id                  GetLayerId()                                         
 inline bool                GizmoTranslation(const char* _id, float _translation_[3], bool _local)                           { return GizmoTranslation(MakeId(_id), _translation_, _local);   }
 inline bool                GizmoRotation(const char* _id, float _rotation_[3*3], bool _local)                               { return GizmoRotation(MakeId(_id), _rotation_, _local);}
 inline bool                GizmoScale(const char* _id, float _scale_[3])                                                    { return GizmoScale(MakeId(_id), _scale_); }
-inline bool                GizmoScale9Coners(const char* _id, float _scale_[3], bool _local = false)                            { return GizmoScale9Coners(MakeId(_id), _scale_, _local); }
+inline bool                GizmoScale9Corners(const char* _id, float _scale_[3], float _translation_[3], const float _baseSize[3], bool _local = false) { return GizmoScale9Corners(MakeId(_id), _scale_, _translation_, _baseSize, _local); }
 inline bool                GizmoAabbResize(const char* _id, float _center[3], float _half[3])                               { return GizmoAabbResize(MakeId(_id), _center, _half); }
 inline bool                Gizmo(const char* _id, float _translation_[3], float _rotation_[3*3], float _scale_[3])          { return Gizmo(MakeId(_id), _translation_, _rotation_, _scale_); }
-inline bool                Gizmo(const char* _id, float _transform_[4*4])                                                   { return Gizmo(MakeId(_id), _transform_); }
+inline bool                Gizmo(const char* _id, float _transform_[4*4], const float _baseSize[3])                         { return Gizmo(MakeId(_id), _transform_, _baseSize); }
 inline bool                GizmoWasActivated()                                                                              { return GetContext().idWasActivated(); }
 inline Id                  GetActiveId()                                                                                    { return GetContext().m_appActiveId;}
 inline Id                  GetHotId()                                                                                       { return GetContext().m_appHotId; }
