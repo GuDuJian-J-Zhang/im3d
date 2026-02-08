@@ -198,6 +198,7 @@ IM3D_API bool GizmoTranslation(Id _id, float _translation_[3], bool _local = fal
 IM3D_API bool GizmoRotation(Id _id, float _rotation_[3*3], bool _local = false);
 IM3D_API bool GizmoScale(Id _id, float _scale_[3]);
 IM3D_API bool GizmoAabbResize(Id id, float _center[3], float _half[3]);
+IM3D_API bool GizmoScale9Coners(Id _id, float _scale_[3], bool _local = false);
 IM3D_API bool Gizmo(Id _id, float _transform_[4*4]);
 IM3D_API bool Gizmo(Id _id, float _translation_[3], float _rotation_[3*3], float _scale_[3]);
 
@@ -888,6 +889,7 @@ inline Id                  GetLayerId()                                         
 inline bool                GizmoTranslation(const char* _id, float _translation_[3], bool _local)                           { return GizmoTranslation(MakeId(_id), _translation_, _local);   }
 inline bool                GizmoRotation(const char* _id, float _rotation_[3*3], bool _local)                               { return GizmoRotation(MakeId(_id), _rotation_, _local);}
 inline bool                GizmoScale(const char* _id, float _scale_[3])                                                    { return GizmoScale(MakeId(_id), _scale_); }
+inline bool                GizmoScale9Coners(const char* _id, float _scale_[3], bool _local = false)                            { return GizmoScale9Coners(MakeId(_id), _scale_, _local); }
 inline bool                GizmoAabbResize(const char* _id, float _center[3], float _half[3])                               { return GizmoAabbResize(MakeId(_id), _center, _half); }
 inline bool                Gizmo(const char* _id, float _translation_[3], float _rotation_[3*3], float _scale_[3])          { return Gizmo(MakeId(_id), _translation_, _rotation_, _scale_); }
 inline bool                Gizmo(const char* _id, float _transform_[4*4])                                                   { return Gizmo(MakeId(_id), _transform_); }

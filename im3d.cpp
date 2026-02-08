@@ -1330,6 +1330,307 @@ bool Im3d::GizmoScale(Id _id, float _scale_[3])
 	return ret;
 }
 
+// Helper for 9-corner scale gizmo: draw a small cube (local space)
+static void GizmoScale9_DrawCube(const Vec3& _center, float _size, Color _color)
+{
+	float hs = _size * 0.5f;
+	Vec3 v[8] = {
+		_center + Vec3(-hs, -hs, -hs),
+		_center + Vec3( hs, -hs, -hs),
+		_center + Vec3( hs,  hs, -hs),
+		_center + Vec3(-hs,  hs, -hs),
+		_center + Vec3(-hs, -hs,  hs),
+		_center + Vec3( hs, -hs,  hs),
+		_center + Vec3( hs,  hs,  hs),
+		_center + Vec3(-hs,  hs,  hs)
+	};
+	const int faces[6][4] = {
+		{0,1,2,3}, {5,4,7,6}, {4,0,3,7},
+		{1,5,6,2}, {3,2,6,7}, {4,5,1,0}
+	};
+	Context& ctx = GetContext();
+	ctx.begin(PrimitiveMode_Triangles);
+	ctx.setColor(_color);
+	for (int i = 0; i < 6; ++i) {
+		ctx.vertex(v[faces[i][0]]);
+		ctx.vertex(v[faces[i][1]]);
+		ctx.vertex(v[faces[i][2]]);
+		ctx.vertex(v[faces[i][0]]);
+		ctx.vertex(v[faces[i][2]]);
+		ctx.vertex(v[faces[i][3]]);
+	}
+	ctx.end();
+}
+
+bool Im3d::GizmoScale9Coners(Id _id, float _scale_[3], bool _local)
+{
+	Context& ctx = GetContext();
+	ctx.pushId(_id);
+	ctx.m_appId = _id;
+
+	Vec3 scale(_scale_[0], _scale_[1], _scale_[2]);
+	Vec3 origin = ctx.getMatrix().getTranslation();
+	Vec3 right = Normalize(ctx.getMatrix().getCol(0));
+	Vec3 up    = Normalize(ctx.getMatrix().getCol(1));
+	Vec3 fwd   = Normalize(ctx.getMatrix().getCol(2));
+	if (!_local)
+	{
+		right = Vec3(1, 0, 0);
+		up    = Vec3(0, 1, 0);
+		fwd   = Vec3(0, 0, 1);
+	}
+
+	const float baseOffset = 0.5f;
+	const float heightOffset = 1.0f;
+	float halfX = baseOffset * scale.x;
+	float halfZ = baseOffset * scale.z;
+	float height = heightOffset * scale.y;
+
+	float handleRadius = ctx.pixelsToWorldSize(origin, ctx.m_gizmoSizePixels * 2.0f);
+	float cubeSize = handleRadius;
+
+	#if IM3D_CULL_GIZMOS
+		if (!ctx.isVisible(origin, height + Max(halfX, halfZ)))
+		{
+			ctx.popId();
+			return false;
+		}
+	#endif
+
+	const AppData& appData = ctx.getAppData();
+	Ray ray(appData.m_cursorRayOrigin, appData.m_cursorRayDirection);
+	bool inGizmo = ctx.m_appHotId == ctx.m_appId || Intersects(ray, Sphere(origin, height + Max(halfX, halfZ)));
+
+	// Local-space handle positions (Y-up box: bottom y=0, top y=height, XZ centered)
+	static const int kNumHandles = 9;
+	Vec3 localPos[9] = {
+		Vec3(-halfX, 0, -halfZ), Vec3(halfX, 0, -halfZ), Vec3(-halfX, 0, halfZ), Vec3(halfX, 0, halfZ),
+		Vec3(0, 0, -halfZ), Vec3(0, 0, halfZ), Vec3(-halfX, 0, 0), Vec3(halfX, 0, 0),
+		Vec3(0, height, 0)
+	};
+	Id handleIds[9] = {
+		MakeId("9c0"), MakeId("9c1"), MakeId("9c2"), MakeId("9c3"),
+		MakeId("9c4"), MakeId("9c5"), MakeId("9c6"), MakeId("9c7"),
+		MakeId("9c8")
+	};
+	// Handle type: 0=corner XZ, 1=edge Z, 2=edge X, 3=top Y
+	int handleType[9] = { 0, 0, 0, 0, 1, 1, 2, 2, 3 };
+
+	Vec3 worldPos[9];
+	for (int i = 0; i < kNumHandles; ++i)
+		worldPos[i] = origin + right * localPos[i].x + up * localPos[i].y + fwd * localPos[i].z;
+
+	// Hit test: closest handle
+	if (inGizmo && !ctx.isKeyDown(Action_Select))
+	{
+		float bestT = 1e30f;
+		Id bestId = Id_Invalid;
+		for (int i = 0; i < kNumHandles; ++i)
+		{
+			float t0, t1;
+			if (Intersect(ray, Sphere(worldPos[i], handleRadius), t0, t1) && t0 < bestT)
+			{
+				bestT = t0;
+				bestId = handleIds[i];
+			}
+		}
+		if (bestId != Id_Invalid)
+			ctx.makeHot(bestId, bestT, true);
+		else if (ctx.m_appId == ctx.m_appHotId)
+		{
+			for (int i = 0; i < kNumHandles; ++i)
+				if (handleIds[i] == ctx.m_hotId) { ctx.resetId(); break; }
+		}
+	}
+
+	// Behavior: apply scale from ray interaction
+	Vec3& storedScale = ctx.m_gizmoStateVec3;
+	Vec3& storedInitialHit = *((Vec3*)ctx.m_gizmoStateMat3.m); // initial intersection on drag plane
+	bool ret = false;
+
+	for (int i = 0; i < kNumHandles; ++i)
+	{
+		if (handleIds[i] != ctx.m_activeId) continue;
+
+		if (!ctx.isKeyDown(Action_Select))
+		{
+			ctx.makeActive(Id_Invalid);
+			ret = true;
+			break;
+		}
+
+		// Drag: use drag plane through storedInitialHit (like GizmoAabbResize) to avoid first-frame jump
+		if (handleType[i] == 3) // Top: scale Y only (fixed vertical plane through Y axis and initial click)
+		{
+			Vec3 toStored = storedInitialHit - origin;
+			if (Length2(toStored) >= 1e-12f)
+			{
+				Vec3 planeNorm = Normalize(Cross(up, Normalize(toStored)));
+				Plane plane(planeNorm, origin);
+				float t0;
+				if (Intersect(ray, plane, t0))
+				{
+					Vec3 hit = ray.m_origin + ray.m_direction * t0;
+					float currentY = Dot(hit - origin, up);
+					float storedY = Dot(toStored, up);
+					if (fabsf(storedY) < 1e-6f) storedY = 1e-6f;
+					float factor = currentY / storedY;
+					factor = Max(factor, 1e-4f);
+					factor = Snap(factor, appData.m_snapScale);
+					scale.y = storedScale.y * factor;
+					_scale_[1] = scale.y;
+					ret = true;
+				}
+			}
+		}
+		else
+		{
+			// Use drag plane through storedInitialHit (like GizmoAabbResize) for smooth dragging
+			Vec3 planeOrigin = storedInitialHit;
+			Vec3 planeNormal;
+			if (appData.m_projOrtho)
+				planeNormal = appData.m_viewDirection;
+			else
+			{
+				Vec3 toPlane = planeOrigin - appData.m_viewOrigin;
+				float len = Length(toPlane);
+				if (len >= 1e-5f)
+					planeNormal = toPlane / len;
+				else
+					planeNormal = up;
+			}
+			Plane dragPlane(planeNormal, planeOrigin);
+			float t0;
+			if (Intersect(ray, dragPlane, t0))
+			{
+				Vec3 hit = ray.m_origin + ray.m_direction * t0;
+				Vec3 toHit = hit - origin;
+				Vec3 toStored = storedInitialHit - origin;
+				float factor;
+				if (handleType[i] == 0) // Corner: radial scale XZ
+				{
+					float lenCur = Length(Vec3(Dot(toHit, right), 0.0f, Dot(toHit, fwd)));
+					float lenStored = Length(Vec3(Dot(toStored, right), 0.0f, Dot(toStored, fwd)));
+					if (lenStored < 1e-6f) lenStored = 1e-6f;
+					factor = lenCur / lenStored;
+					factor = Max(factor, 1e-4f);
+					factor = Snap(factor, appData.m_snapScale);
+					scale.x = storedScale.x * factor;
+					scale.z = storedScale.z * factor;
+					_scale_[0] = scale.x;
+					_scale_[2] = scale.z;
+				}
+				else if (handleType[i] == 1) // Edge Z: scale Z only (signed distance along fwd, like GizmoAabbResize)
+				{
+					float curZ = Dot(toHit, fwd);
+					float storedZ = Dot(toStored, fwd);
+					if (fabsf(storedZ) < 1e-6f) storedZ = (storedZ >= 0.0f ? 1e-6f : -1e-6f);
+					factor = curZ / storedZ;
+					factor = Max(factor, 1e-4f);
+					factor = Snap(factor, appData.m_snapScale);
+					scale.z = storedScale.z * factor;
+					_scale_[2] = scale.z;
+				}
+				else // Edge X (handleType 2): scale X only (signed distance along right)
+				{
+					float curX = Dot(toHit, right);
+					float storedX = Dot(toStored, right);
+					if (fabsf(storedX) < 1e-6f) storedX = (storedX >= 0.0f ? 1e-6f : -1e-6f);
+					factor = curX / storedX;
+					factor = Max(factor, 1e-4f);
+					factor = Snap(factor, appData.m_snapScale);
+					scale.x = storedScale.x * factor;
+					_scale_[0] = scale.x;
+				}
+				ret = true;
+			}
+		}
+		break;
+	}
+
+	// Start drag on click: store intersection on drag plane (like GizmoAabbResize uses storedInitialHit)
+	if (inGizmo && ctx.isKeyDown(Action_Select))
+		for (int i = 0; i < kNumHandles; ++i)
+			if (handleIds[i] == ctx.m_hotId)
+			{
+				ctx.makeActive(handleIds[i]);
+				storedScale = scale;
+				if (handleType[i] == 3) // Top: use vertical plane through Y axis and click point
+				{
+					float t0, t1;
+					if (Intersect(ray, Sphere(worldPos[i], handleRadius), t0, t1))
+					{
+						Vec3 clickHit = ray.m_origin + ray.m_direction * t0;
+						Vec3 toClick = clickHit - origin;
+						if (Length2(toClick) >= 1e-12f)
+						{
+							Vec3 planeNorm = Normalize(Cross(up, Normalize(toClick)));
+							Plane plane(planeNorm, origin);
+							float t;
+							if (Intersect(ray, plane, t))
+								storedInitialHit = ray.m_origin + ray.m_direction * t;
+							else
+								storedInitialHit = clickHit;
+						}
+						else
+							storedInitialHit = clickHit;
+					}
+				}
+				else // Bottom handles: use horizontal plane
+				{
+					Plane plane(up, origin);
+					float t;
+					if (Intersect(ray, plane, t))
+						storedInitialHit = ray.m_origin + ray.m_direction * t;
+					else
+					{
+						float t0, t1;
+						if (Intersect(ray, Sphere(worldPos[i], handleRadius), t0, t1))
+							storedInitialHit = ray.m_origin + ray.m_direction * t0 - up * Dot(ray.m_origin + ray.m_direction * t0 - origin, up);
+					}
+				}
+				break;
+			}
+
+	// Draw with rotation+translation only (no scale) so gizmo cubes/lines stay constant screen size
+	#ifdef IM3D_GIZMO_LAYER_ID
+		ctx.pushLayerId(IM3D_GIZMO_LAYER_ID);
+	#endif
+	ctx.pushEnableSorting(true);
+	Mat4 drawMatrix(origin, Mat3(right, up, fwd), Vec3(1.0f, 1.0f, 1.0f));
+	ctx.pushMatrix(drawMatrix);
+
+	Color lineColor(0.4f, 0.4f, 0.4f, 0.4f);
+	for (int i = 0; i < kNumHandles; ++i)
+	{
+		bool isActive = (handleIds[i] == ctx.m_activeId);
+		bool isHot = (handleIds[i] == ctx.m_hotId);
+		Color cubeColor = isActive ? Color_GizmoHighlight : (isHot ? Color(0.8f, 0.8f, 0.8f, 1.0f) : Color(0.6f, 0.6f, 0.6f, 1.0f));
+		GizmoScale9_DrawCube(localPos[i], cubeSize, cubeColor);
+	}
+
+	DrawLine(localPos[0], localPos[1], 1.0f, lineColor);
+	DrawLine(localPos[1], localPos[3], 1.0f, lineColor);
+	DrawLine(localPos[3], localPos[2], 1.0f, lineColor);
+	DrawLine(localPos[2], localPos[0], 1.0f, lineColor);
+	DrawLine(Vec3(-halfX, 0, -halfZ), Vec3(-halfX, height, -halfZ), 1.0f, lineColor);
+	DrawLine(Vec3(halfX, 0, -halfZ), Vec3(halfX, height, -halfZ), 1.0f, lineColor);
+	DrawLine(Vec3(-halfX, 0, halfZ), Vec3(-halfX, height, halfZ), 1.0f, lineColor);
+	DrawLine(Vec3(halfX, 0, halfZ), Vec3(halfX, height, halfZ), 1.0f, lineColor);
+	DrawLine(Vec3(-halfX, height, -halfZ), Vec3(halfX, height, -halfZ), 1.0f, lineColor);
+	DrawLine(Vec3(halfX, height, -halfZ), Vec3(halfX, height, halfZ), 1.0f, lineColor);
+	DrawLine(Vec3(halfX, height, halfZ), Vec3(-halfX, height, halfZ), 1.0f, lineColor);
+	DrawLine(Vec3(-halfX, height, halfZ), Vec3(-halfX, height, -halfZ), 1.0f, lineColor);
+
+	ctx.popMatrix();
+	ctx.popEnableSorting();
+	#ifdef IM3D_GIZMO_LAYER_ID
+		ctx.popLayerId();
+	#endif
+	ctx.popId();
+	return ret;
+}
+
 // Helper: get 4 vertices of AABB face. Face order matches faceAxis/faceSign: 0 x+, 1 x-, 2 y+, 3 y-, 4 z+, 5 z-.
 static void GetAabbFaceVertices(const Vec3& _min, const Vec3& _max, int _faceIndex, Vec3 _out[4])
 {
@@ -1600,7 +1901,7 @@ bool Im3d::Gizmo(Id _id, float _transform_[4*4])
 		case GizmoMode_Scale:
 		{
 			Vec3 scale = outMat4->getScale();
-			if (GizmoScale(_id, scale))
+			if (GizmoScale9Coners(_id, scale))
 			{
 				outMat4->setScale(scale);
 				ret = true;
