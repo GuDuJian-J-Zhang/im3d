@@ -189,6 +189,24 @@ IM3D_API bool GizmoTranslation(const char* _id, float _translation_[3], bool _lo
 IM3D_API bool GizmoRotation(const char* _id, float _rotation_[3*3], bool _local = false);
 IM3D_API bool GizmoScale(const char* _id, float _scale_[3]); // local scale only
 IM3D_API bool GizmoAabbResize(const char* _id, float _center[3], float _half[3]);
+
+// Bambu-style scale gizmo: 9 handles on AABB (4 corners + 4 edge midpoints + 1 top center), drag one side with opposite fixed.
+struct BambuScaleConfig
+{
+	float handleScreenSize;
+	float lineWidth;
+	float dashLength;
+	float dashGap;
+	BambuScaleConfig()
+		: handleScreenSize(15.0f)
+		, lineWidth(2.0f)
+		, dashLength(10.0f)
+		, dashGap(5.0f)
+	{}
+};
+IM3D_API bool GizmoBambuScale(Id _id, Vec3& _aabbMin, Vec3& _aabbMax, const BambuScaleConfig& _config = BambuScaleConfig());
+IM3D_API bool GizmoBambuScale(const char* _id, Vec3& _aabbMin, Vec3& _aabbMax, const BambuScaleConfig& _config = BambuScaleConfig());
+
 // Unified gizmo, selects local/global, translation/rotation/scale based on the context-global gizmo modes. Return true if the gizmo is active.
 IM3D_API bool Gizmo(const char* _id, float _translation_[3], float _rotation_[3*3], float _scale_[3]); // any of _translation_/_rotation_/_scale_ may be null.
 IM3D_API bool Gizmo(const char* _id, float _transform_[4*4]);
@@ -889,6 +907,7 @@ inline bool                GizmoTranslation(const char* _id, float _translation_
 inline bool                GizmoRotation(const char* _id, float _rotation_[3*3], bool _local)                               { return GizmoRotation(MakeId(_id), _rotation_, _local);}
 inline bool                GizmoScale(const char* _id, float _scale_[3])                                                    { return GizmoScale(MakeId(_id), _scale_); }
 inline bool                GizmoAabbResize(const char* _id, float _center[3], float _half[3])                               { return GizmoAabbResize(MakeId(_id), _center, _half); }
+inline bool                GizmoBambuScale(const char* _id, Vec3& _aabbMin, Vec3& _aabbMax, const BambuScaleConfig& _config = BambuScaleConfig()) { return GizmoBambuScale(MakeId(_id), _aabbMin, _aabbMax, _config); }
 inline bool                Gizmo(const char* _id, float _translation_[3], float _rotation_[3*3], float _scale_[3])          { return Gizmo(MakeId(_id), _translation_, _rotation_, _scale_); }
 inline bool                Gizmo(const char* _id, float _transform_[4*4])                                                   { return Gizmo(MakeId(_id), _transform_); }
 inline bool                GizmoWasActivated()                                                                              { return GetContext().idWasActivated(); }

@@ -1330,6 +1330,289 @@ bool Im3d::GizmoScale(Id _id, float _scale_[3])
 	return ret;
 }
 
+// --- GizmoBambuScale: Bambu-style 9-handle AABB scale gizmo ---
+namespace BambuScale
+{
+	enum HandleType
+	{
+		Handle_None = -1,
+		Handle_BottomCorner0 = 0,
+		Handle_BottomCorner1 = 1,
+		Handle_BottomCorner2 = 2,
+		Handle_BottomCorner3 = 3,
+		Handle_BottomEdgeX0 = 4,
+		Handle_BottomEdgeX1 = 5,
+		Handle_BottomEdgeY0 = 6,
+		Handle_BottomEdgeY1 = 7,
+		Handle_TopCenter = 8
+	};
+
+	struct HandlePositions
+	{
+		Vec3 bottomCorners[4];
+		Vec3 bottomEdgesX[2];
+		Vec3 bottomEdgesY[2];
+		Vec3 topCenter;
+	};
+
+	inline HandlePositions ComputeHandlePositions(const Vec3& aabbMin, const Vec3& aabbMax)
+	{
+		HandlePositions pos;
+		float midX = (aabbMin.x + aabbMax.x) * 0.5f;
+		float midY = (aabbMin.y + aabbMax.y) * 0.5f;
+		float z0 = aabbMin.z;
+		float z1 = aabbMax.z;
+		pos.bottomCorners[0] = Vec3(aabbMin.x, aabbMin.y, z0);
+		pos.bottomCorners[1] = Vec3(aabbMax.x, aabbMin.y, z0);
+		pos.bottomCorners[2] = Vec3(aabbMax.x, aabbMax.y, z0);
+		pos.bottomCorners[3] = Vec3(aabbMin.x, aabbMax.y, z0);
+		pos.bottomEdgesX[0] = Vec3(aabbMin.x, midY, z0);
+		pos.bottomEdgesX[1] = Vec3(aabbMax.x, midY, z0);
+		pos.bottomEdgesY[0] = Vec3(midX, aabbMin.y, z0);
+		pos.bottomEdgesY[1] = Vec3(midX, aabbMax.y, z0);
+		pos.topCenter = Vec3(midX, midY, z1);
+		return pos;
+	}
+
+	inline void DrawSolidCube(Context& ctx, const Vec3& center, float worldSize, Color color)
+	{
+		ctx.pushColor(color);
+		float hs = worldSize * 0.5f;
+		DrawAlignedBoxFilled(center - Vec3(hs, hs, hs), center + Vec3(hs, hs, hs));
+		ctx.popColor();
+	}
+
+	inline void DrawDashedLineWorld(Context& ctx, const Vec3& start, const Vec3& end, Color color, float screenWidth, float dashLen, float gapLen)
+	{
+		Vec3 dir = end - start;
+		float totalLen = Length(dir);
+		if (totalLen < 1e-6f) return;
+		dir = dir / totalLen;
+		float dashWorld = ctx.pixelsToWorldSize(start, dashLen);
+		float gapWorld = ctx.pixelsToWorldSize(start, gapLen);
+		float segmentLen = dashWorld + gapWorld;
+		if (segmentLen <= 0.0f) return;
+		ctx.pushColor(color);
+		ctx.pushSize(screenWidth);
+		ctx.begin(PrimitiveMode_Lines);
+		float currentDist = 0.0f;
+		bool drawDash = true;
+		while (currentDist < totalLen)
+		{
+			if (drawDash)
+			{
+				float dashEnd = Min(currentDist + dashWorld, totalLen);
+				ctx.vertex(start + dir * currentDist);
+				ctx.vertex(start + dir * dashEnd);
+				currentDist = dashEnd;
+			}
+			else
+				currentDist += gapWorld;
+			drawDash = !drawDash;
+		}
+		ctx.end();
+		ctx.popSize();
+		ctx.popColor();
+	}
+
+	inline void ApplyScale(int handleType, const Vec3& dragDelta, const Vec3& oldMin, const Vec3& oldMax, Vec3& outMin, Vec3& outMax)
+	{
+		outMin = oldMin;
+		outMax = oldMax;
+		const float kMin = 0.01f;
+		switch (handleType)
+		{
+		case Handle_BottomCorner0:
+			outMin.x = Min(oldMax.x - kMin, oldMin.x + dragDelta.x);
+			outMin.y = Min(oldMax.y - kMin, oldMin.y + dragDelta.y);
+			break;
+		case Handle_BottomCorner1:
+			outMax.x = Max(oldMin.x + kMin, oldMax.x + dragDelta.x);
+			outMin.y = Min(oldMax.y - kMin, oldMin.y + dragDelta.y);
+			break;
+		case Handle_BottomCorner2:
+			outMax.x = Max(oldMin.x + kMin, oldMax.x + dragDelta.x);
+			outMax.y = Max(oldMin.y + kMin, oldMax.y + dragDelta.y);
+			break;
+		case Handle_BottomCorner3:
+			outMin.x = Min(oldMax.x - kMin, oldMin.x + dragDelta.x);
+			outMax.y = Max(oldMin.y + kMin, oldMax.y + dragDelta.y);
+			break;
+		case Handle_BottomEdgeX0:
+			outMin.x = Min(oldMax.x - kMin, oldMin.x + dragDelta.x);
+			break;
+		case Handle_BottomEdgeX1:
+			outMax.x = Max(oldMin.x + kMin, oldMax.x + dragDelta.x);
+			break;
+		case Handle_BottomEdgeY0:
+			outMin.y = Min(oldMax.y - kMin, oldMin.y + dragDelta.y);
+			break;
+		case Handle_BottomEdgeY1:
+			outMax.y = Max(oldMin.y + kMin, oldMax.y + dragDelta.y);
+			break;
+		case Handle_TopCenter:
+			outMax.z = Max(oldMin.z + kMin, oldMax.z + dragDelta.z);
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+bool Im3d::GizmoBambuScale(Id _id, Vec3& _aabbMin, Vec3& _aabbMax, const BambuScaleConfig& _config)
+{
+	using namespace BambuScale;
+	Context& ctx = GetContext();
+	const AppData& ad = ctx.getAppData();
+	ctx.pushId(_id);
+	ctx.m_appId = _id;
+
+	HandlePositions positions = ComputeHandlePositions(_aabbMin, _aabbMax);
+	Vec3 aabbCenter = (_aabbMin + _aabbMax) * 0.5f;
+	float handleWorldSize = ctx.pixelsToWorldSize(aabbCenter, _config.handleScreenSize);
+	float pickRadius = handleWorldSize * 0.6f;
+
+	Ray ray(ad.m_cursorRayOrigin, ad.m_cursorRayDirection);
+	Sphere bounds(aabbCenter, Length(_aabbMax - _aabbMin) * 0.5f + handleWorldSize);
+	bool inGizmo = ctx.m_appHotId == ctx.m_appId || Intersects(ray, bounds);
+
+	static const int kNumHandles = 9;
+	Id handleIds[9] = {
+		MakeId("b0"), MakeId("b1"), MakeId("b2"), MakeId("b3"),
+		MakeId("b4"), MakeId("b5"), MakeId("b6"), MakeId("b7"),
+		MakeId("b8")
+	};
+	Vec3* handleWorldPos[9] = {
+		&positions.bottomCorners[0], &positions.bottomCorners[1], &positions.bottomCorners[2], &positions.bottomCorners[3],
+		&positions.bottomEdgesX[0], &positions.bottomEdgesX[1], &positions.bottomEdgesY[0], &positions.bottomEdgesY[1],
+		&positions.topCenter
+	};
+
+	if (inGizmo && !ctx.isKeyDown(Action_Select))
+	{
+		float bestT = 1e30f;
+		Id bestId = Id_Invalid;
+		for (int i = 0; i < kNumHandles; ++i)
+		{
+			float t0, t1;
+			if (Intersect(ray, Sphere(*handleWorldPos[i], pickRadius), t0, t1) && t0 < bestT)
+			{
+				bestT = t0;
+				bestId = handleIds[i];
+			}
+		}
+		if (bestId != Id_Invalid)
+			ctx.makeHot(bestId, bestT, true);
+		else if (ctx.m_appId == ctx.m_appHotId)
+		{
+			for (int i = 0; i < kNumHandles; ++i)
+				if (handleIds[i] == ctx.m_hotId) { ctx.resetId(); break; }
+		}
+	}
+
+	Vec3& storedMin = ctx.m_gizmoStateVec3;
+	Vec3& storedMax = *((Vec3*)&ctx.m_gizmoStateMat3.m[0]);
+	Vec3& storedInitialHit = *((Vec3*)&ctx.m_gizmoStateMat3.m[3]);
+	bool ret = false;
+	int activeHandle = Handle_None;
+	for (int i = 0; i < kNumHandles; ++i)
+		if (handleIds[i] == ctx.m_activeId) { activeHandle = i; break; }
+
+	if (activeHandle >= 0)
+	{
+		if (!ctx.isKeyDown(Action_Select))
+		{
+			ctx.makeActive(Id_Invalid);
+			ret = true;
+		}
+		else
+		{
+			Vec3 planeOrigin = storedInitialHit;
+			Vec3 planeNormal;
+			if (ad.m_projOrtho)
+				planeNormal = ad.m_viewDirection;
+			else
+			{
+				Vec3 toPlane = planeOrigin - ad.m_viewOrigin;
+				float len = Length(toPlane);
+				planeNormal = (len >= 1e-5f) ? (toPlane / len) : Vec3(0, 0, 1);
+			}
+			Plane dragPlane(planeNormal, planeOrigin);
+			float t;
+			if (Intersect(ray, dragPlane, t) && t >= 0.0f)
+			{
+				Vec3 currentHit = ray.m_origin + ray.m_direction * t;
+				Vec3 dragDelta = currentHit - storedInitialHit;
+				ApplyScale(activeHandle, dragDelta, storedMin, storedMax, _aabbMin, _aabbMax);
+				ret = true;
+			}
+		}
+	}
+
+	if (inGizmo && ctx.isKeyDown(Action_Select))
+		for (int i = 0; i < kNumHandles; ++i)
+			if (handleIds[i] == ctx.m_hotId)
+			{
+				ctx.makeActive(handleIds[i]);
+				storedMin = _aabbMin;
+				storedMax = _aabbMax;
+				Vec3 planeOrigin = *handleWorldPos[i];
+				Vec3 planeNormal = ad.m_projOrtho ? ad.m_viewDirection : Normalize(planeOrigin - ad.m_viewOrigin);
+				Plane plane(planeNormal, planeOrigin);
+				float t;
+				if (Intersect(ray, plane, t) && t >= 0.0f)
+					storedInitialHit = ray.m_origin + ray.m_direction * t;
+				else
+					storedInitialHit = planeOrigin;
+				break;
+			}
+
+	#ifdef IM3D_GIZMO_LAYER_ID
+		ctx.pushLayerId(IM3D_GIZMO_LAYER_ID);
+	#endif
+	ctx.pushEnableSorting(true);
+
+	Color colorRed = Color_Red;
+	Color colorGreen = Color_Green;
+	DrawDashedLineWorld(ctx, positions.bottomCorners[0], positions.bottomCorners[3], colorRed, _config.lineWidth, _config.dashLength, _config.dashGap);
+	DrawDashedLineWorld(ctx, positions.bottomCorners[1], positions.bottomCorners[2], colorRed, _config.lineWidth, _config.dashLength, _config.dashGap);
+	DrawDashedLineWorld(ctx, positions.bottomCorners[0], positions.bottomCorners[1], colorGreen, _config.lineWidth, _config.dashLength, _config.dashGap);
+	DrawDashedLineWorld(ctx, positions.bottomCorners[3], positions.bottomCorners[2], colorGreen, _config.lineWidth, _config.dashLength, _config.dashGap);
+
+	Color cyanColor(0.0f, 0.8f, 0.8f, 1.0f);
+	bool isHot = (ctx.m_appHotId == ctx.m_appId);
+	for (int i = 0; i < 4; ++i)
+	{
+		bool hi = isHot && ctx.m_hotId == handleIds[i];
+		bool ac = (ctx.m_activeId == handleIds[i]);
+		DrawSolidCube(ctx, positions.bottomCorners[i], handleWorldSize, (hi || ac) ? Color_GizmoHighlight : cyanColor);
+	}
+	for (int i = 0; i < 2; ++i)
+	{
+		bool hi = isHot && ctx.m_hotId == handleIds[4 + i];
+		bool ac = (ctx.m_activeId == handleIds[4 + i]);
+		DrawSolidCube(ctx, positions.bottomEdgesX[i], handleWorldSize, (hi || ac) ? Color_GizmoHighlight : colorRed);
+	}
+	for (int i = 0; i < 2; ++i)
+	{
+		bool hi = isHot && ctx.m_hotId == handleIds[6 + i];
+		bool ac = (ctx.m_activeId == handleIds[6 + i]);
+		DrawSolidCube(ctx, positions.bottomEdgesY[i], handleWorldSize, (hi || ac) ? Color_GizmoHighlight : colorGreen);
+	}
+	{
+		bool hi = isHot && ctx.m_hotId == handleIds[8];
+		bool ac = (ctx.m_activeId == handleIds[8]);
+		DrawSolidCube(ctx, positions.topCenter, handleWorldSize, (hi || ac) ? Color_GizmoHighlight : Color_Blue);
+	}
+
+	ctx.popEnableSorting();
+	#ifdef IM3D_GIZMO_LAYER_ID
+		ctx.popLayerId();
+	#endif
+	ctx.popId();
+	return ret;
+}
+
 // Helper: get 4 vertices of AABB face. Face order matches faceAxis/faceSign: 0 x+, 1 x-, 2 y+, 3 y-, 4 z+, 5 z-.
 static void GetAabbFaceVertices(const Vec3& _min, const Vec3& _max, int _faceIndex, Vec3 _out[4])
 {
